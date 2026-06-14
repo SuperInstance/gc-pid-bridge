@@ -1,0 +1,14 @@
+[package]
+name = "gc-pid-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Bridge between gc-intelligent.sh (bash) and ternary-pid (Rust) — host-level disk PID controller"
+
+[dependencies]
+ternary-pid = { git = "https://github.com/SuperInstance/ternary-pid" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "gc-pid-bridge"
+path = "src/main.rs"
