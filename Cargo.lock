@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "gc-pid-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "pid-cascade",
  "serde",
  "serde_json",
- "ternary-pid",
 ]
 
 [[package]]
@@ -22,6 +22,10 @@ name = "memchr"
 version = "2.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88904434abc2901f197fe8cc55f0445e7ded921dba5911dad2e2b39b48e663c4"
+
+[[package]]
+name = "pid-cascade"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"
@@ -94,11 +98,6 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
-
-[[package]]
-name = "ternary-pid"
-version = "0.1.0"
-source = "git+https://github.com/SuperInstance/ternary-pid#293901c6e1398828cd04cabc44ee27d7ef361a0f"
 
 [[package]]
 name = "unicode-ident"

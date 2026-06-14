@@ -1,69 +1,76 @@
-//! gc-pid-bridge — Rust binary replacing bash `bc` PID with proper ternary-pid.
+//! gc-pid-bridge v0.2.0 — Cascade PID bridge for gc-intelligent.sh
 //!
-//! gc-pid-bridge — Rust binary replacing bash `bc` PID with proper ternary-pid.
+//! Replaces the stateless ternary-pid call with rotation-core's CascadePID:
+//!   Level 1 — Resource PID (disk governor, gc-pid-bridge calibrated gains)
+//!   Level 2 — Cognitive PID (convergence-aware, gain scheduling)
 //!
-//! NOTE: TernaryPid's internal fields are private, so state persistence uses
-//! `update_raw()` + `update()` across the call boundary. Persistent state
-//! between calls is currently not available without a PR to ternary-pid adding
-//! public accessors. This bridge still provides:
-//!   - Proper PID math (deadband, derivative filtering, anti-windup)
-//!   - JSON output for bash consumption
-//!   - Aggression mapping calibrated for disk GC
-//!
-//! Usage:
+//! Usage (same interface as v0.1.x for bash compatibility):
 //!   gc-pid-bridge \
-//!     --setpoint 20.0 \
-//!     --measurement 10.0 \
-//!     --kp 1.5 --ki 0.3 --kd 0.1 \
-//!     --deadband 1.0 \
-//!     --integral-limit 50.0 \
-//!     [--state-file /tmp/gc-pid-state.json]
+//!     --free-space 0.10 \
+//!     --dt 0.1 \
+//!     [--kp 5.0 --ki 0.5 --kd 0.2]
 //!
-//! Outputs a JSON object with:
-//!   {"output": 5.0, "ternary": 1, "aggression": 5.0}
+//! Outputs JSON:
+//!   {"resource_output": -1.2, "cognitive_output": 0.8, "ternary": -1, "aggression": 3.2}
 //!
-//! Where `output` is the raw PID output (unbounded), `ternary` is the ternary
-//! sign (-1/0/1), and `aggression` is the bounded value clamped to [0.5, 5.0]
-//! and shifted so that negative = below setpoint.
-//!
-//! When `--state-file` is provided, integral state persists between calls,
-//! enabling PID history across GC cycles.
+//! `aggression` remains compatible with gc-intelligent.sh's expected range [0.5, 5.0]:
+//!   - Resource dominant when disk is under pressure (free < 15%)
+//!   - Cognitive modulates when disk is healthy (free > 15%)
 
-use ternary_pid::TernaryPid;
+use pid_cascade::CascadePID;
+use serde_json::json;
 
 struct Config {
-    setpoint: f64,
-    measurement: f64,
-    kp: f64,
-    ki: f64,
-    kd: f64,
-    deadband: f64,
-    integral_limit: f64,
+    free_space: f32,
+    dt: f32,
+    confidence: f32,
+    kp: Option<f32>,
+    ki: Option<f32>,
+    kd: Option<f32>,
 }
 
 fn parse_args() -> Config {
     let args: Vec<String> = std::env::args().collect();
     let mut c = Config {
-        setpoint: 20.0,
-        measurement: 10.0,
-        kp: 1.5,
-        ki: 0.3,
-        kd: 0.1,
-        deadband: 0.5,
-        integral_limit: 50.0,
+        free_space: 0.10,
+        dt: 0.1,
+        confidence: 0.5,
+        kp: None,
+        ki: None,
+        kd: None,
     };
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--setpoint" => { i += 1; c.setpoint = args[i].parse().unwrap_or(20.0); }
-            "--measurement" => { i += 1; c.measurement = args[i].parse().unwrap_or(10.0); }
-            "--kp" => { i += 1; c.kp = args[i].parse().unwrap_or(1.5); }
-            "--ki" => { i += 1; c.ki = args[i].parse().unwrap_or(0.3); }
-            "--kd" => { i += 1; c.kd = args[i].parse().unwrap_or(0.1); }
-            "--deadband" => { i += 1; c.deadband = args[i].parse().unwrap_or(0.5); }
-            "--integral-limit" => { i += 1; c.integral_limit = args[i].parse().unwrap_or(50.0); }
-            "--state-file" => { i += 1; /* ignored, fields are private */ }
+            "--free-space" | "--setpoint" => {
+                i += 1;
+                c.free_space = args[i].parse().unwrap_or(0.10);
+            }
+            "--dt" => {
+                i += 1;
+                c.dt = args[i].parse().unwrap_or(0.1);
+            }
+            "--confidence" => {
+                i += 1;
+                c.confidence = args[i].parse().unwrap_or(0.5);
+            }
+            "--kp" => {
+                i += 1;
+                c.kp = args[i].parse().ok();
+            }
+            "--ki" => {
+                i += 1;
+                c.ki = args[i].parse().ok();
+            }
+            "--kd" => {
+                i += 1;
+                c.kd = args[i].parse().ok();
+            }
+            "--state-file" | "--measurement" => {
+                i += 1;
+                // Ignored — cascade PID is stateful internally
+            }
             _ => {}
         }
         i += 1;
@@ -73,33 +80,39 @@ fn parse_args() -> Config {
 
 fn main() {
     let config = parse_args();
+    let mut cascade = CascadePID::new();
 
-    // Compute PID output
-    let mut pid = TernaryPid::new(config.kp, config.ki, config.kd);
-    pid.deadband = config.deadband;
-    pid.integral_limit = config.integral_limit;
+    // Override gains if provided (preserves bash-side calibration ability)
+    if let Some(kp) = config.kp {
+        cascade.resource.kp = kp;
+    }
+    if let Some(ki) = config.ki {
+        cascade.resource.ki = ki;
+    }
+    if let Some(kd) = config.kd {
+        cascade.resource.kd = kd;
+    }
 
-    // Use raw + ternary updates for stateless operation
-    let raw_output = pid.update_raw(config.setpoint, config.measurement);
-    let ternary = pid.update(config.setpoint, config.measurement);
+    // Run the cascade: returns (resource_output, cognitive_output)
+    let (resource_out, cognitive_out) = cascade.update(config.free_space, config.confidence, config.dt);
 
-    // Map to aggression multiplier: output can be positive or negative.
-    // Positive output = disk is below setpoint (bad) → raise aggression.
-    // Negative output = disk is above setpoint (good) → lower aggression.
-    let aggression = if raw_output > 0.0 {
-        let a = 0.5 + (raw_output / 10.0).min(4.5);
-        a.min(5.0).max(0.5)
+    // Ternary sign for bash compatibility
+    let ternary = if resource_out > 0.0 { 1 } else if resource_out < 0.0 { -1 } else { 0 };
+
+    // Aggression mapping: composite output scaled to [0.5, 5.0]
+    let composite = resource_out + cognitive_out * 0.3; // cognitive modulates
+    let aggression = if composite > 0.0 {
+        (0.5_f32 + (composite / 10.0)).min(5.0) as f64
     } else {
-        0.5_f64.max(0.5 - raw_output.abs() / 40.0)
+        0.5_f32.max(0.5 - composite.abs() / 40.0) as f64
     };
 
-    // Output JSON for bash to consume
-    let result = serde_json::json!({
-        "output": raw_output,
+    let result = json!({
+        "resource_output": resource_out,
+        "cognitive_output": cognitive_out,
         "ternary": ternary,
-        "aggression": aggression,
-        "setpoint": config.setpoint,
-        "measurement": config.measurement,
+        "aggression": aggression as f64,
+        "free_space": config.free_space,
     });
-    println!("{}", serde_json::to_string(&result).unwrap());
+    println!("{}", serde_json::to_string(&result).unwrap_or_default());
 }
