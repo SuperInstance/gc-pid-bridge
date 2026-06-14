@@ -1,14 +1,19 @@
 [package]
 name = "gc-pid-bridge"
-version = "0.2.0"
+version = "1.2.0"
 edition = "2021"
-description = "Bridge between gc-intelligent.sh (bash) and rotation-core cascade PID — host-level disk PID controller with cognitive overlay"
+description = "ARM Neoverse-N1 optimized PID aggression multiplier — drop-in binary replacement for bash bc PID in gc-intelligent.sh"
 
 [dependencies]
-pid-cascade = { path = "../the-rotation/crates/pid-cascade" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+ternary-pid = { git = "https://github.com/SuperInstance/ternary-pid" }
 
 [[bin]]
 name = "gc-pid-bridge"
 path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# target-cpu=neoverse-n1 passed via RUSTFLAGS (unstable rustflags in Cargo.toml)

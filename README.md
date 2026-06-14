@@ -1,37 +1,37 @@
-# gc-pid-bridge — Rust PID controller for gc-intelligent.sh
+# gc-pid-bridge — ARM Neoverse-N1 optimized PID aggression bridge
 
-A thin Rust binary that wraps [`ternary-pid`](https://github.com/SuperInstance/ternary-pid) 
-for use by the host-level GC system, replacing the old bash `bc` PID implementation.
+A thin Rust binary wrapping [`ternary-pid`](https://github.com/SuperInstance/ternary-pid)
+for use by the host-level GC system. **v1.2.0** replaces the old bash `bc` PID math with
+an optimized ARM64 binary tuned for Neoverse-N1.
 
-## The Isomorphism
-
-This bridge is a concrete realization of the cross-domain synergy discovered between:
-
-| System | Domain | Implementation |
-|--------|--------|---------------|
-| `gc-intelligent.sh` | Host disk management | Bash PID (replaced) |
-| `ternary-pid` | Process control | Rust crate (now used here) |
-| `gc-pid-bridge` | **Bridge** | This binary |
-
-All three apply ternary decision theory to different domains. This bridge makes the 
-connection operational.
-
-## Usage
+## Interface (v1.2.0+)
 
 ```bash
-gc-pid-bridge --setpoint 20 --measurement 12 --kp 5.0 --ki 0.5 --kd 0.2 --deadband 1.0
+gc-pid-bridge <current_usage>
 ```
 
-Output (JSON):
-```json
-{"aggression":4.9,"measurement":12.0,"output":41.0,"setpoint":20.0,"ternary":1}
+- **current_usage**: disk usage percentage 0–100
+- **stdout**: aggression multiplier as a float (0.5–5.0)
+- **exit 0** on success, **exit 1** on bad argument
+
+### Examples
+
+```bash
+$ gc-pid-bridge 30    # healthy: 70% free → 3.8
+$ gc-pid-bridge 90    # critical: 10% free → 5.0
 ```
 
-Fields:
-- `aggression` — clamped to [0.5, 5.0], ready for GC eviction multiplier
-- `ternary` — ternary action {-1, 0, +1} 
-- `output` — raw PID output (unbounded)
-- `setpoint`, `measurement` — echo-back for verification
+## Behind the Scenes
+
+A stateless ternary-pid controller computes:
+```
+error = setpoint(20% free) − current_usage
+pid_output = Kp·error + Ki·∫error + Kd·d(error)/dt
+aggression = clamp(0.5 + |pid_output|×0.06, 0.5, 5.0)
+```
+
+Built with `-C target-cpu=neoverse-n1` for optimal SIMD/cache-locality on ARM
+Neoverse-N1 cores (Oracle Ampere, AWS Graviton2, etc.)
 
 ## Installation
 
@@ -40,28 +40,37 @@ cargo install --git https://github.com/SuperInstance/gc-pid-bridge
 ```
 
 Or build locally:
+
 ```bash
-cd gc-pid-bridge && cargo build --release
+cd gc-pid-bridge
+RUSTFLAGS="-C target-cpu=neoverse-n1" cargo build --release
 sudo cp target/release/gc-pid-bridge /usr/local/bin/
 ```
 
 ## Integration
 
-The bridge is auto-detected by `gc-intelligent.sh`. If installed, it's used instead 
-of the bash `bc` fallback. No configuration needed.
+Auto-detected by `gc-intelligent.sh`. If installed, the optimized Rust binary is used
+instead of the bash `bc` fallback. Set the `PID_BRIDGE` env var to override discovery.
 
-## Calibration
+## Default PID Constants
 
-Default constants (Kp=5.0, Ki=0.5, Kd=0.2) produce:
-- ≤10% free → 5.0x aggression (max)
-- 12% free → ≈4.9x (just below crit threshold)
-- 16% free → ≈2.7x (moderate concern)
-- 20% free → 0.5x (min — all good)
+| Gain | Value | Role |
+|------|-------|------|
+| Kp   | 5.0   | Proportional — immediate response to error |
+| Ki   | 0.5   | Integral — eliminate steady-state error |
+| Kd   | 0.2   | Derivative — dampen overshoot |
 
-These can be overridden with `--kp`, `--ki`, `--kd` flags.
+## Aggression Mapping
+
+| Usage | Free Space | Aggression | Label |
+|-------|-----------|------------|-------|
+| ≤30%  | ≥70%      | 0.5 – 1.5  | Minimal |
+| 50%   | 50%       | ≈2.3       | Moderate |
+| 70%   | 30%       | ≈3.5       | Concern |
+| 80%   | 20%       | ≈4.1       | Warning |
+| ≥88%  | ≤12%      | 5.0        | Critical |
 
 ## Related
 
 - [`ternary-pid`](https://github.com/SuperInstance/ternary-pid) — the underlying crate
 - [`gc-intelligent.sh`](../scripts/gc-intelligent.sh) — host-level GC system
-- [`CROSS_DOMAIN_SYNERGY.md`](./CROSS_DOMAIN_SYNERGY.md) — the theory behind the bridge
